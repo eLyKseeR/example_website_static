@@ -1,0 +1,3 @@
+# made by scripts/backup.sh: the archive and the keys (never commit them)
+out/
+**/*.local

@@ -1,0 +1,99 @@
+# nginx, with the archive mounted by a sidecar (eLyKseeR, lxr_mount) at /lxr/data and seen at /data.
+# The files are read only. (A mount is passed on to the other container only when it lies below
+# the mount point of the shared volume: therefore /lxr/data, and a link /data.)
+# Needs Kubernetes 1.29 or later and the objects of scripts/deploy.sh: the config map lxr-config, the secrets lxr-keys and lxr-sinks, the claim lxr-repo.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nginx-site
+data:
+  default.conf: |
+    server {
+      listen 80;
+      root /data;
+      index index.html;
+      location / { try_files $uri $uri/ =404; }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: website
+spec:
+  replicas: 1
+  strategy: { type: Recreate }    # the claim of the database can be mounted by one node
+  selector:
+    matchLabels: { app: website }
+  template:
+    metadata:
+      labels: { app: website }
+    spec:
+      initContainers:
+        # a "native" sidecar: it starts before nginx and stops after it
+        - name: lxr-mount
+          image: ghcr.io/elykseer/elykseer-ml-mount:main
+          restartPolicy: Always
+          securityContext:
+            privileged: true      # to mount, and to pass the mount on to nginx
+          envFrom:
+            - configMapRef: { name: lxr-config }    # LXR_ID, LXR_SIGNER
+          env:
+            - { name: LXR_SNAPSHOT, value: latest }
+            - { name: GNUPGHOME, value: /gnupg }     # in memory: the private key never reaches a disk
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              # a killed lxr_mount leaves a dead mount behind: remove it before and after
+              unmount() { umount -l /lxr/data 2>/dev/null || true; }
+              unmount
+              chmod 700 "$GNUPGHOME"
+              mkdir -p /lxr/data
+              gpg --batch --import /keys/reader.asc /keys/signer.asc
+              lxr_mount -x /cache -d /repo/db -i "$LXR_ID" --signer "$LXR_SIGNER" --snapshot "$LXR_SNAPSHOT" \
+                --sources /sinks/sinks.json /lxr/data &
+              pid=$!
+              trap 'kill -TERM $pid 2>/dev/null || true' TERM INT
+              until wait $pid; status=$?; ! kill -0 $pid 2>/dev/null; do :; done
+              unmount
+              exit $status
+          startupProbe:           # nginx starts once the archive is mounted
+            exec:
+              command: ["sh", "-c", "grep -q ' /lxr/data fuse.lxr ' /proc/self/mounts"]
+            periodSeconds: 1
+            failureThreshold: 120
+          volumeMounts:
+            - { name: repo, mountPath: /repo, readOnly: true }
+            - { name: sinks, mountPath: /sinks, readOnly: true }
+            - { name: keys, mountPath: /keys, readOnly: true }
+            - { name: gnupg, mountPath: /gnupg }
+            - { name: cache, mountPath: /cache }
+            - { name: lxr, mountPath: /lxr, mountPropagation: Bidirectional }
+      containers:
+        - name: nginx
+          image: nginx:1.29-alpine
+          command: ["sh", "-c", "ln -sfn /lxr/data /data && exec nginx -g 'daemon off;'"]
+          ports: [ { containerPort: 80 } ]
+          readinessProbe:
+            httpGet: { path: /index.html, port: 80 }
+          volumeMounts:
+            - { name: lxr, mountPath: /lxr, mountPropagation: HostToContainer, readOnly: true }
+            - { name: site, mountPath: /etc/nginx/conf.d/default.conf, subPath: default.conf, readOnly: true }
+      volumes:
+        - name: repo
+          persistentVolumeClaim: { claimName: lxr-repo, readOnly: true }
+        - name: sinks
+          secret: { secretName: lxr-sinks, defaultMode: 0400 }   # lxr refuses secrets that others can read
+        - name: keys
+          secret: { secretName: lxr-keys, defaultMode: 0400 }
+        - { name: gnupg, emptyDir: { medium: Memory } }
+        - { name: cache, emptyDir: {} }      # fetched chunks (encrypted)
+        - { name: lxr, emptyDir: {} }
+        - { name: site, configMap: { name: nginx-site } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: website
+spec:
+  selector: { app: website }
+  ports: [ { port: 80, targetPort: 80 } ]

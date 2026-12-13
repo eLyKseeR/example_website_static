@@ -1,0 +1,10 @@
+# The meta data database (db) and the chunks (sink) of the archive; scripts/deploy.sh fills it.
+# Chunks on the same volume keep this example small: use S3 or another sink for more
+# (see doc/11_Sinks_and_Sources.md of elykseer-ml) and change sinks.json.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: lxr-repo
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 1Gi } }
