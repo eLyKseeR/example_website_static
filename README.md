@@ -5,9 +5,43 @@ through an [eLyKseeR](https://github.com/eLyKseeR/elykseer-ml) archive. The web 
 in Kubernetes. A sidecar container of its pod (`elykseer-ml-mount`) mounts the archive, read only,
 at `/lxr/data`; nginx sees it as `/data` and serves it.
 
-```
-data/ --scripts/backup.sh--> out/ (encrypted archive + keys) --scripts/deploy.sh--> cluster:
-  volume (db, chunks), secrets (keys) -> pod: [sidecar lxr_mount] -> /lxr/data -> [nginx] -> /data
+```mermaid
+flowchart LR
+  subgraph local["Workstation"]
+    data["data/<br/>index.html, pages, images/"]
+    backup["scripts/backup.sh<br/>(docker: elykseer-ml)"]
+    out["out/<br/>db, sink, keys, sinks.json<br/>gnupg (keep offline)"]
+    deploy["scripts/deploy.sh<br/>(kubectl)"]
+    data --> backup --> out
+    out --> deploy
+  end
+
+  subgraph k8s["Kubernetes, namespace esa-hubble"]
+    cm["ConfigMap lxr-config<br/>LXR_ID, LXR_SIGNER"]
+    sec["Secrets lxr-keys, lxr-sinks"]
+    pvc[("PVC lxr-repo<br/>db + sink chunks")]
+    nginxcfg["ConfigMap nginx-site<br/>default.conf"]
+    subgraph pod["Pod website (Deployment, 1 replica)"]
+      side["sidecar lxr-mount<br/>(privileged)<br/>lxr_mount"]
+      shared[/"emptyDir lxr<br/>/lxr/data (FUSE mount)"/]
+      nginx["nginx<br/>root /data -> /lxr/data"]
+      side -- "mounts, read only<br/>(Bidirectional)" --> shared
+      shared -- "HostToContainer" --> nginx
+    end
+    svc["Service website :80"]
+    nginx --> svc
+  end
+
+  deploy -- "creates / applies" --> cm
+  deploy --> sec
+  deploy -- "fills via lxr-fill pod" --> pvc
+  deploy -- "applies website.yaml" --> pod
+  deploy --> nginxcfg
+  cm --> side
+  sec --> side
+  pvc --> side
+  nginxcfg --> nginx
+  svc --> browser(["Browser<br/>kubectl port-forward 8080:80"])
 ```
 
 The images with their original URL:
@@ -97,6 +131,40 @@ Change `data/`, run `scripts/backup.sh`, then `scripts/deploy.sh`. The script re
 `sink` on the volume while the web server is stopped, then starts it again. The sidecar mounts
 `latest` (`LXR_SNAPSHOT` in `website.yaml`; a time as in the snapshot names pins a version), and a
 running mount does not change when new backups appear.
+
+## What is stored in the cluster
+
+Everything on the volume is encrypted. Only the FUSE mount inside the pod shows the readable site.
+(Checked on `kind` with `kubectl exec`; a spot check, not a cryptographic audit.)
+
+| Object | Form |
+|---|---|
+| Deployment `website` (1 replica), Pod 2/2 | sidecar `lxr-mount` (privileged) and `nginx:1.29-alpine` |
+| Service `website` | ClusterIP, port 80 |
+| PVC `lxr-repo` | 1 Gi, `ReadWriteOnce`: `db/` and `sink/` |
+| ConfigMap `lxr-config` | archive ID `01-esa-hubble`, fingerprint of the signer (public) |
+| Secret `lxr-keys` | `reader.asc`: the armored PGP **private** key of the reader; `signer.asc`: public key |
+| Secret `lxr-sinks` | `sinks.json`: points to `/repo/sink`, holds no credentials |
+
+On the volume (seen from the sidecar, `/repo`):
+- `sink/`: 434 chunk files of 256 KiB (31 MB), named by hash (`ab/f9/e535…df9ab.lxr`): no file names.
+  The first bytes of a chunk are random (`65 b1 f7 0f 91 19 3b 5e …`), without a magic number.
+- `db/`: a git-style object store (461 files) addressed by hash.
+- Searching all chunks finds no `<html`, `<img`, `Hubble` or `NASA`, and no JPEG header
+  (`FFD8FFE0`/`FFD8FFE1`). Searching `db/` and `sink/` finds no `heic1307a` or `index.html`.
+
+What nginx sees:
+- `lxr on /lxr/data type fuse.lxr (ro,…)`, and `/data` is a link to it.
+- `index.html` starts with `<!DOCTYPE html>`, `images/heic1307a.jpg` with `ff d8 ff e0 … JFIF`;
+  `/data/images` is 11.8 MB of real JPEGs.
+- The sidecar decrypts on read, in memory. Its GnuPG home is an in-memory `emptyDir`
+  (`medium: Memory`): the private key never reaches a disk.
+
+Limits:
+- The cluster holds the reader private key as a Secret: whoever can read secrets in `esa-hubble` can
+  decrypt the archive. Someone with only the volume sees ciphertext.
+- macOS metadata files (`._db`, `._sink`, `._eb`, …) from `tar` in `deploy.sh` end up on the volume.
+  They are harmless and not needed.
 
 ## What to consider
 
